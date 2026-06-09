@@ -1,0 +1,755 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CROWBAR // BLOODBORNE HUNTER EDITION</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+        body {
+            background-color: #010103; color: #eee; font-family: 'Courier New', Courier, monospace;
+            display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden;
+        }
+        #game-container {
+            position: relative; width: 800px; height: 450px;
+            box-shadow: 0 0 60px rgba(138, 0, 0, 0.3); border: 4px solid #1a1a24; background: #000;
+        }
+        canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
+        .crt-effect {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: linear-gradient(rgba(10, 10, 20, 0) 50%, rgba(0, 0, 0, 0.4) 50%);
+            background-size: 100% 4px; pointer-events: none; opacity: 0.9;
+        }
+    </style>
+</head>
+<body>
+
+<div id="game-container">
+    <canvas id="gameCanvas" width="800" height="450"></canvas>
+    <div class="crt-effect"></div>
+</div>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+const GAME_WIDTH = 800;
+const GAME_HEIGHT = 450;
+let LEVEL_WIDTH = 3200;
+
+const STATES = { TITLE: 0, TERMINAL: 1, GAMEPLAY: 2, GAMEOVER: 3, VICTORY: 4 };
+let currentState = STATES.TITLE;
+let keys = {};
+let particles = [];
+let screenShake = 0;
+let camera = { x: 0 };
+
+// --- ENVIRONNEMENTS (7 NIVEAUX) ---
+const levels = [
+    { id: 1, name: "FAUBOURG CENTRAL", locked: false, color: "#2c2c35", bg: "#08080a", enemyType: 'mutant', crates: 3 },
+    { id: 2, name: "RUES INONDÉES", locked: false, color: "#22333b", bg: "#050a0f", enemyType: 'drone', crates: 3 },
+    { id: 3, name: "VIEUX QUARTIER", locked: false, color: "#3a2e2e", bg: "#120808", enemyType: 'infected', crates: 4 },
+    { id: 4, name: "CATACOMBES", locked: true, color: "#1a1c1a", bg: "#050505", enemyType: 'arachnid', crates: 5 },
+    { id: 5, name: "PONT DU CLERC", locked: true, color: "#3b3b4f", bg: "#0b0b14", enemyType: 'soldier', crates: 5 },
+    { id: 6, name: "LA GRANDE CHASSE", locked: true, color: "#4a1515", bg: "#1a0505", enemyType: 'all', crates: 6 },
+    { id: 7, name: "CAUCHEMAR DU CHASSEUR", locked: true, color: "#550000", bg: "#110000", enemyType: 'boss_only', crates: 2, width: 2000 }
+];
+let selectedLevelIndex = 0;
+let currentZone = null;
+let storyLog = "UNE BÊTE HIDEUSE... VOUS ÊTES UN CHASSEUR, N'EST-CE PAS ?";
+
+let endPortal = { x: LEVEL_WIDTH - 150, y: 310, w: 40, h: 100 };
+
+function checkCollision(rect1, rect2) {
+    if (!rect1 || !rect2) return false;
+    return rect1.x < rect2.x + rect2.w && rect1.x + rect1.w > rect2.x &&
+           rect1.y < rect2.y + rect2.h && rect1.y + rect1.h > rect2.y;
+}
+
+class Crate {
+    constructor(x, y) {
+        this.x = x; this.y = y; this.w = 42; this.h = 42; this.hp = 40;
+    }
+    takeDamage(amount) {
+        this.hp -= amount;
+        screenShake = 3;
+        for(let i=0; i<6; i++) particles.push(new Particle(this.x+21, this.y+21, '#664422', 3, 'scatter'));
+        if(this.hp <= 0) {
+            for(let i=0; i<15; i++) particles.push(new Particle(this.x+21, this.y+21, '#442211', 5, 'scatter'));
+        }
+    }
+    draw() {
+        // Caisse en bois style victorien/gothique
+        ctx.fillStyle = '#221105'; ctx.fillRect(this.x, this.y, this.w, this.h);
+        ctx.strokeStyle = '#442211'; ctx.lineWidth = 2; ctx.strokeRect(this.x, this.y, this.w, this.h);
+        ctx.beginPath(); ctx.moveTo(this.x, this.y); ctx.lineTo(this.x+this.w, this.y+this.h);
+        ctx.moveTo(this.x+this.w, this.y); ctx.lineTo(this.x, this.y+this.h); ctx.stroke();
+    }
+}
+
+class Boss {
+    constructor(x, y) {
+        this.x = x; this.y = y; this.w = 120; this.h = 90; 
+        this.hp = 600; this.maxHp = 600; // NERF: PV divisés par 2
+        this.speed = 1.0; // NERF: Moins rapide
+        this.vy = 0;
+        this.shootCooldown = 0;
+        this.stateTimer = 0;
+        this.action = 'idle'; 
+        this.facing = -1;
+    }
+    update(player) {
+        this.vy += 0.5;
+        let diffX = player.x - this.x;
+        this.facing = Math.sign(diffX) || -1;
+
+        this.stateTimer++;
+        if (this.stateTimer > 130) {
+            this.stateTimer = 0;
+            let r = Math.random();
+            if (r < 0.45) this.action = 'shoot';
+            else if (r < 0.8) this.action = 'charge';
+            else { this.action = 'jump'; this.vy = -10; }
+        }
+
+        if (this.action === 'charge') {
+            this.x += this.facing * this.speed * 2.2;
+        } else if (this.action === 'shoot') {
+            this.shootCooldown++;
+            if (this.shootCooldown > 40) { // NERF: Tire moins vite
+                this.shootCooldown = 0;
+                projectiles.push(new Projectile(this.x + (this.facing > 0 ? this.w - 20 : 10), this.y + 40, this.facing * 6, '#ff0055'));
+            }
+        } else {
+            this.x += this.facing * this.speed * 0.5;
+        }
+
+        if (this.x < camera.x + 20) this.x = camera.x + 20;
+        if (this.x > camera.x + GAME_WIDTH - this.w - 20) this.x = camera.x + GAME_WIDTH - this.w - 20;
+
+        this.y += this.vy;
+
+        if (checkCollision(this, player) && player.dashTimer <= 0) {
+            player.takeDamage(10);
+            player.vx = this.facing * 8;
+        }
+    }
+    takeDamage(amount, direction) {
+        this.hp -= amount;
+        screenShake = 9;
+        for(let i=0; i<8; i++) particles.push(new Particle(this.x+this.w/2, this.y+this.h/2, '#8a0000', 4, 'blood'));
+        if (this.hp <= 0) {
+            for(let i=0; i<60; i++) particles.push(new Particle(this.x+this.w/2, this.y+this.h/2, '#aa0000', 6, 'blood'));
+        }
+    }
+    draw() {
+        // Monstre corrompu par le sang
+        ctx.fillStyle = '#110000'; ctx.fillRect(this.x + 10, this.y + 10, this.w - 20, this.h - 10);
+        ctx.strokeStyle = '#8a0000'; ctx.lineWidth = 3; ctx.strokeRect(this.x + 10, this.y + 10, this.w - 20, this.h - 10);
+        
+        let pulse = Math.sin(Date.now() * 0.02) * 5;
+        ctx.fillStyle = '#ff0022';
+        ctx.fillRect(this.x + 40 - pulse/2, this.y + 35 - pulse/2, 40 + pulse, 40 + pulse);
+
+        // Crâne bestial
+        ctx.fillStyle = '#3a3a45';
+        ctx.fillRect(this.x + (this.facing === 1 ? this.w - 40 : 10), this.y - 15, 30, 25);
+        ctx.fillStyle = '#ff0000';
+        if(this.facing === 1) ctx.fillRect(this.x + this.w - 25, this.y - 5, 8, 5);
+        else ctx.fillRect(this.x + 15, this.y - 5, 8, 5);
+
+        ctx.strokeStyle = '#220000'; ctx.lineWidth = 4;
+        let step = Math.sin(Date.now() * 0.025) * 8;
+        ctx.beginPath();
+        ctx.moveTo(this.x + 10, this.y + 20); ctx.lineTo(this.x - 20, this.y + 60 + step); ctx.lineTo(this.x - 15, this.y + this.h + 10);
+        ctx.moveTo(this.x + 10, this.y + 40); ctx.lineTo(this.x - 20, this.y + 70 - step); ctx.lineTo(this.x - 10, this.y + this.h + 20);
+        ctx.moveTo(this.x + this.w - 10, this.y + 20); ctx.lineTo(this.x + this.w + 20, this.y + 60 - step); ctx.lineTo(this.x + this.w + 15, this.y + this.h + 10);
+        ctx.moveTo(this.x + this.w - 10, this.y + 40); ctx.lineTo(this.x + this.w + 20, this.y + 70 + step); ctx.lineTo(this.x + this.w + 10, this.y + this.h + 20);
+        ctx.stroke();
+    }
+}
+
+class Player {
+    constructor(x, y) {
+        this.x = x; this.y = y;
+        this.w = 26; this.h = 48;
+        this.vx = 0; this.vy = 0;
+        this.speed = 5.0; 
+        this.jumpForce = 12.0; 
+        this.gravity = 0.45; 
+        this.grounded = false;
+        this.facing = 1; 
+        
+        this.hp = 300; 
+        this.maxHp = 300;
+        this.dashCooldown = 0;
+        this.dashTimer = 0;
+        this.dashSpeed = 15; 
+        
+        this.isAttacking = false;
+        this.attackTimer = 0;
+        this.comboCount = 0;
+        this.comboResetTimer = 0;
+        this.stylePoints = 0;
+        this.styleRank = "DULL"; 
+    }
+
+    update() {
+        if (this.dashCooldown > 0) this.dashCooldown--;
+
+        if (this.dashTimer > 0) {
+            this.dashTimer--;
+            this.vy = 0; 
+            this.x += this.dashSpeed * this.facing;
+            if(this.dashTimer % 2 === 0) {
+                particles.push(new Particle(this.x + this.w/2, this.y + this.h/2, 'rgba(100, 100, 110, 0.4)', 18, 'ghost'));
+            }
+        } else {
+            if (keys['q'] || keys['a'] || keys['ArrowLeft']) { this.vx = -this.speed; this.facing = -1; } 
+            else if (keys['d'] || keys['ArrowRight']) { this.vx = this.speed; this.facing = 1; } 
+            else { this.vx *= 0.55; } 
+
+            this.vy += this.gravity;
+            this.x += this.vx;
+            this.y += this.vy;
+        }
+
+        if (this.x < camera.x + 10) this.x = camera.x + 10;
+        if (this.x > camera.x + GAME_WIDTH - this.w - 10) this.x = camera.x + GAME_WIDTH - this.w - 10;
+
+        if (this.isAttacking) {
+            this.attackTimer--;
+            if (this.attackTimer <= 0) this.isAttacking = false;
+        }
+
+        if (this.comboResetTimer > 0) {
+            this.comboResetTimer--;
+            if (this.comboResetTimer === 0) {
+                this.comboCount = 0;
+                this.stylePoints = Math.max(0, this.stylePoints - 10);
+            }
+        }
+        this.updateStyleRank();
+
+        if (this.y > GAME_HEIGHT) {
+            this.takeDamage(15);
+            this.x = Math.max(80, this.x - 200); this.y = 100; this.vy = 0;
+        }
+    }
+
+    jump() {
+        if (this.grounded && this.dashTimer <= 0) {
+            this.vy = -this.jumpForce;
+            this.grounded = false;
+            for(let i=0; i<6; i++) particles.push(new Particle(this.x+this.w/2, this.y+this.h, '#444', 4, 'scatter'));
+        }
+    }
+
+    dash() {
+        if (this.dashCooldown === 0 && this.dashTimer <= 0) {
+            this.dashTimer = 10;
+            this.dashCooldown = 25; 
+            this.stylePoints += 5;
+            screenShake = 3;
+        }
+    }
+
+    attack() {
+        if (!this.isAttacking) {
+            this.isAttacking = true;
+            this.attackTimer = 14;
+            this.comboCount++;
+            this.comboResetTimer = 140; 
+            this.stylePoints += 8;
+
+            let isDashAttack = this.dashTimer > 0;
+            let attackRange = isDashAttack ? 75 : 65;
+            let hitBox = {
+                x: this.facing === 1 ? this.x + this.w : this.x - attackRange,
+                y: this.y - 10,
+                w: attackRange,
+                h: this.h + 20
+            };
+
+            let arcColor = '#c9c9c9'; // Couleur de lame métallique
+            if (this.comboCount >= 4) arcColor = '#ff2222'; // Coup chargé sanglant
+            particles.push(new Particle(hitBox.x + hitBox.w/2, hitBox.y + hitBox.h/2, arcColor, isDashAttack ? 20 : 16, 'slash', this.facing));
+
+            enemies.forEach(enemy => {
+                if (checkCollision(hitBox, enemy)) {
+                    let dmg = 35 + (this.comboCount * 5); 
+                    if (isDashAttack) dmg *= 1.4;
+                    enemy.takeDamage(dmg, this.facing);
+                    this.stylePoints += 20;
+                    screenShake = isDashAttack ? 9 : 5;
+                    // Effet d'éclaboussure de sang "Bloodborne style"
+                    for(let i=0; i<10; i++) particles.push(new Particle(enemy.x+enemy.w/2, enemy.y+enemy.h/2, '#990000', 4, 'blood'));
+                }
+            });
+
+            if (boss && checkCollision(hitBox, boss)) {
+                let dmg = 35 + (this.comboCount * 5);
+                boss.takeDamage(dmg, this.facing);
+                this.stylePoints += 25;
+                screenShake = 8;
+            }
+
+            for (let i = crates.length - 1; i >= 0; i--) {
+                if (checkCollision(hitBox, crates[i])) {
+                    crates[i].takeDamage(30);
+                    if (crates[i].hp <= 0) crates.splice(i, 1);
+                }
+            }
+        }
+    }
+
+    updateStyleRank() {
+        if (this.stylePoints > 150) this.styleRank = "SSS";
+        else if (this.stylePoints > 100) this.styleRank = "SS";
+        else if (this.stylePoints > 60) this.styleRank = "S";
+        else if (this.stylePoints > 35) this.styleRank = "A";
+        else if (this.stylePoints > 15) this.styleRank = "B";
+        else this.styleRank = "";
+    }
+
+    takeDamage(amount) {
+        if (this.dashTimer > 0) return; 
+        this.hp -= amount;
+        screenShake = 12;
+        this.comboCount = 0;
+        this.stylePoints = Math.max(0, this.stylePoints - 20);
+        for (let i=0; i<15; i++) particles.push(new Particle(this.x+this.w/2, this.y+this.h/2, '#ff0000', 4, 'blood'));
+        if (this.hp <= 0) currentState = STATES.GAMEOVER;
+    }
+
+    draw() {
+        let animY = (!this.grounded) ? -2 : (this.vx !== 0 ? Math.sin(Date.now()*0.025)*2.5 : 0);
+
+        // --- LOOK DU HUNTER (BLOODBORNE) ---
+        
+        // Pèlerine (Capelet) sur les épaules
+        ctx.fillStyle = '#222';
+        ctx.fillRect(this.x - 4, this.y + 14 + animY, this.w + 8, 12);
+
+        // Cache-poussière sombre (Manteau)
+        ctx.fillStyle = '#1a1a1a';
+        ctx.fillRect(this.x, this.y + 14 + animY, this.w, this.h - 14); 
+        // Détails du manteau
+        ctx.fillStyle = '#0a0a0a';
+        ctx.fillRect(this.x + (this.facing === 1 ? 5 : 15), this.y + 14 + animY, 6, this.h - 14);
+
+        // Visage caché par un bandana/col
+        ctx.fillStyle = '#555'; 
+        ctx.fillRect(this.x + 4, this.y + 6 + animY, this.w - 8, 8);
+        ctx.fillStyle = '#3a3a3a'; 
+        ctx.fillRect(this.x + 2, this.y + 10 + animY, this.w - 4, 6);
+
+        // Chapeau Tricorne du Chasseur
+        ctx.fillStyle = '#111'; 
+        ctx.beginPath(); 
+        ctx.moveTo(this.x - 6, this.y + 6 + animY); 
+        ctx.lineTo(this.x + this.w + 6, this.y + 6 + animY); 
+        ctx.lineTo(this.x + this.w / 2, this.y - 6 + animY); 
+        ctx.fill();
+
+        // ARME : Couperet-Scie (Saw Cleaver)
+        ctx.save();
+        ctx.translate(this.x + this.w/2, this.y + 20 + animY);
+        if (this.isAttacking) {
+            ctx.rotate((this.facing === 1 ? 1 : -1) * (this.attackTimer * 0.4) + (this.facing === 1 ? 0.5 : -0.5));
+        } else {
+            ctx.rotate(this.facing === 1 ? -0.2 : 0.2);
+        }
+        
+        // Manche enroulé
+        ctx.fillStyle = '#3d2b1f'; 
+        ctx.fillRect(-2, -15, 4, 30);
+        
+        // Lame pliante biseautée
+        ctx.fillStyle = '#888890';
+        if (this.facing === 1) {
+            ctx.beginPath();
+            ctx.moveTo(2, -15);
+            ctx.lineTo(20, -18);
+            ctx.lineTo(16, 10);
+            ctx.lineTo(2, 0);
+            ctx.fill();
+            // Dentelure de la scie
+            ctx.fillStyle = '#555';
+            for(let i=0; i<4; i++) ctx.fillRect(16 - i*3, -15 + i*6, 2, 3);
+        } else {
+            ctx.beginPath();
+            ctx.moveTo(-2, -15);
+            ctx.lineTo(-20, -18);
+            ctx.lineTo(-16, 10);
+            ctx.lineTo(-2, 0);
+            ctx.fill();
+            ctx.fillStyle = '#555';
+            for(let i=0; i<4; i++) ctx.fillRect(-18 + i*3, -15 + i*6, 2, 3);
+        }
+        ctx.restore();
+    }
+}
+
+class Enemy {
+    constructor(x, y, type) {
+        this.x = x; this.y = y; this.type = type; 
+        if(type === 'drone') { this.w=26; this.h=24; this.hp=35; this.speed=1.3; }
+        if(type === 'infected') { this.w=24; this.h=40; this.hp=50; this.speed=2.0; }
+        if(type === 'mutant') { this.w=34; this.h=50; this.hp=90; this.speed=0.9; }
+        if(type === 'soldier') { this.w=26; this.h=44; this.hp=80; this.speed=1.0; }
+        if(type === 'arachnid') { this.w=36; this.h=24; this.hp=40; this.speed=3.2; }
+        this.vx = this.speed; this.vy = 0;
+        this.shootCooldown = Math.random() * 60;
+    }
+    update(player) {
+        let diffX = player.x - this.x;
+        if (this.type === 'drone') { 
+            this.y += Math.sin(Date.now() * 0.006) * 1.2;
+            if(Math.abs(diffX) < 400) this.x += Math.sign(diffX) * this.speed;
+        } else if (this.type === 'soldier') { 
+            this.vy += 0.5;
+            if (Math.abs(diffX) > 180 && Math.abs(diffX) < 500) this.vx = Math.sign(diffX) * this.speed; else this.vx = 0;
+            this.shootCooldown++;
+            if (this.shootCooldown > 110) { this.shootCooldown = 0; projectiles.push(new Projectile(this.x+(diffX>0?this.w:0), this.y+14, Math.sign(diffX)*4.5, '#ffffaa')); }
+            this.x += this.vx; this.y += this.vy;
+        } else if (this.type === 'arachnid') { 
+            this.vy += 0.5; if(Math.abs(diffX) < 450) this.vx = Math.sign(diffX) * this.speed; else this.vx = 0;
+            if (Math.abs(diffX) < 120 && this.vy === 0.5 && Math.random() < 0.04) this.vy = -6.5; 
+            this.x += this.vx; this.y += this.vy;
+        } else { 
+            this.vy += 0.5; if(Math.abs(diffX) < 500) this.vx = Math.sign(diffX) * this.speed; else this.vx = 0;
+            this.x += this.vx; this.y += this.vy;
+        }
+        if (checkCollision(this, player) && player.dashTimer <= 0) {
+            player.takeDamage((this.type === 'mutant') ? 8 : 4); this.x += (diffX < 0 ? 30 : -30); 
+        }
+    }
+    takeDamage(amount, direction) {
+        this.hp -= amount; this.x += direction * 10; this.vy = -2; 
+        for(let i=0; i<6; i++) particles.push(new Particle(this.x+this.w/2, this.y+this.h/2, '#8a0000', 3, 'blood'));
+        if (this.hp <= 0) {
+            let index = enemies.indexOf(this); if (index > -1) enemies.splice(index, 1);
+            for(let i=0; i<20; i++) particles.push(new Particle(this.x+this.w/2, this.y+this.h/2, '#aa0000', 5, 'blood'));
+        }
+    }
+    draw() {
+        if (this.type === 'drone') {
+            ctx.fillStyle = '#222'; ctx.fillRect(this.x, this.y, this.w, this.h); 
+            ctx.fillStyle = '#aa0000'; ctx.fillRect(this.x + 8, this.y + 8, 8, 8);
+        } else if (this.type === 'infected') {
+            ctx.fillStyle = '#3a2222'; ctx.fillRect(this.x, this.y, this.w, this.h);
+            ctx.fillStyle = '#662222'; ctx.fillRect(this.x, this.y + 10, this.w, 10);
+        } else if (this.type === 'mutant') {
+            ctx.fillStyle = '#1a0505'; ctx.fillRect(this.x, this.y, this.w, this.h);
+            ctx.fillStyle = '#4a0000'; ctx.fillRect(this.x + 4, this.y + 4, this.w-8, 12);
+        } else if (this.type === 'soldier') {
+            ctx.fillStyle = '#22222a'; ctx.fillRect(this.x, this.y, this.w, this.h);
+            ctx.fillStyle = '#aaa'; ctx.fillRect(this.x + 4, this.y + 4, this.w - 8, 6);
+        } else if (this.type === 'arachnid') {
+            ctx.fillStyle = '#111'; ctx.fillRect(this.x + 6, this.y + 4, this.w - 12, this.h - 4);
+            ctx.strokeStyle = '#333'; ctx.lineWidth = 2; 
+            ctx.beginPath(); ctx.moveTo(this.x+6, this.y+12); ctx.lineTo(this.x - 6, this.y + 24);
+            ctx.moveTo(this.x+this.w-6, this.y+12); ctx.lineTo(this.x + this.w + 6, this.y + 24); ctx.stroke();
+        }
+    }
+}
+
+class Projectile {
+    constructor(x, y, vx, color) { this.x = x; this.y = y; this.vx = vx; this.color = color; this.w = 8; this.h = 4; }
+    update(player) {
+        this.x += this.vx;
+        if (checkCollision(this, player) && player.dashTimer <= 0) { player.takeDamage(5); return true; }
+        return (this.x < camera.x - 100 || this.x > camera.x + GAME_WIDTH + 100);
+    }
+    draw() { ctx.fillStyle = this.color; ctx.fillRect(this.x, this.y, this.w, this.h); }
+}
+
+class Particle {
+    constructor(x, y, color, size, type, dir = 1) {
+        this.x = x; this.y = y; this.color = color; this.size = size; this.type = type; this.life = type === 'ghost' ? 12 : 20; this.dir = dir;
+        this.vx = (Math.random() - 0.5) * 5; this.vy = (Math.random() - 0.5) * 5;
+        if (type === 'blood') { this.vy = -Math.random() * 4 - 1; this.vx = (Math.random() - 0.5) * 6; this.life = 30; }
+    }
+    update() { this.life--; if (this.type === 'blood') this.vy += 0.4; if (this.type !== 'slash' && this.type !== 'ghost') { this.x += this.vx; this.y += this.vy; } }
+    draw() {
+        if (this.type === 'slash') {
+            ctx.strokeStyle = this.color; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(this.x - (this.dir * 18), this.y, 45, -Math.PI/2.5, Math.PI/2.5, this.dir < 0); ctx.stroke();
+        } else if (this.type === 'ghost') {
+            ctx.fillStyle = this.color; ctx.fillRect(this.x - 12, this.y - 20, 24, 40);
+        } else {
+            ctx.fillStyle = this.color; ctx.globalAlpha = Math.max(0, this.life / (this.type === 'blood' ? 30 : 20)); ctx.fillRect(this.x, this.y, this.size, this.size); ctx.globalAlpha = 1;
+        }
+    }
+}
+
+let platforms = [];
+let enemies = [];
+let crates = [];
+let projectiles = [];
+let boss = null;
+let player = new Player(100, 150);
+
+function initLevel(zone) {
+    currentZone = zone; boss = null; projectiles = []; particles = [];
+    LEVEL_WIDTH = zone.width || 3200; 
+    
+    platforms = [
+        { x: 0, y: 410, w: 900, h: 40 },
+        { x: 1000, y: 410, w: 1000, h: 40 },
+        { x: 2100, y: 390, w: LEVEL_WIDTH, h: 60 }
+    ];
+
+    if (zone.enemyType !== 'boss_only') {
+        for (let i = 300; i < LEVEL_WIDTH - 600; i += 400) {
+            platforms.push({ x: i, y: 280, w: 160, h: 20 });
+            platforms.push({ x: i + 180, y: 190, w: 120, h: 20 });
+        }
+    } else {
+        platforms.push({ x: LEVEL_WIDTH - 800, y: 300, w: 200, h: 20 });
+        platforms.push({ x: LEVEL_WIDTH - 500, y: 220, w: 150, h: 20 });
+    }
+
+    crates = [];
+    if (zone.crates) {
+        for(let j=0; j<zone.crates; j++) {
+            let cx = 600 + (j * 400) + Math.random()*200;
+            crates.push(new Crate(cx, 368));
+        }
+    }
+
+    enemies = [];
+    if (zone.enemyType === 'boss_only') {
+        boss = new Boss(LEVEL_WIDTH - 700, 280);
+    } else if (zone.enemyType === 'all') {
+        let allTypes = ['mutant', 'drone', 'infected', 'arachnid', 'soldier'];
+        for(let k=0; k<allTypes.length; k++) {
+            let ex = 450 + (k*500) + Math.random()*300;
+            enemies.push(new Enemy(ex, 300, allTypes[k]));
+        }
+    } else {
+        for(let e=0; e<4; e++) {
+            let ex = 450 + (e*700) + Math.random()*300;
+            enemies.push(new Enemy(ex, 300, zone.enemyType));
+        }
+    }
+    
+    player.x = 100; player.y = 150; player.vx = 0; player.vy = 0; player.grounded = false; player.hp = player.maxHp;
+    player.comboCount = 0; player.stylePoints = 0; camera.x = 0;
+}
+
+function gameLoop() {
+    ctx.save();
+    if (screenShake > 0) {
+        ctx.translate((Math.random() - 0.5) * screenShake, (Math.random() - 0.5) * screenShake);
+        screenShake *= 0.85; if (screenShake < 0.5) screenShake = 0;
+    }
+    switch(currentState) {
+        case STATES.TITLE: drawTitleScreen(); break;
+        case STATES.TERMINAL: drawTerminalScreen(); break;
+        case STATES.GAMEPLAY: updateGameplay(); drawGameplay(); break;
+        case STATES.GAMEOVER: drawEndScreen("VOUS ÊTES MORT", "#8a0000", "LA CHASSE CONTINUE..."); break;
+        case STATES.VICTORY: drawEndScreen("PROIE ABATTUE", "#aa0000", "STYLE DE CHASSE : " + player.styleRank); break;
+    }
+    ctx.restore();
+    requestAnimationFrame(gameLoop);
+}
+
+function drawTitleScreen() {
+    ctx.fillStyle = "#020202"; ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
+    ctx.fillStyle = "#8a0000"; ctx.font = "bold 64px 'Courier New'"; ctx.textAlign = "center";
+    ctx.fillText("BLOOD HUNTER", GAME_WIDTH / 2, 180);
+    ctx.fillStyle = "#555"; ctx.font = "14px 'Courier New'";
+    ctx.fillText("CLIC DROIT : COUPERET // SHIFT : ESQUIVE // ESPACE : SAUT", GAME_WIDTH / 2, 260);
+    ctx.fillStyle = (Math.floor(Date.now() / 400) % 2 === 0) ? "#8a0000" : "#330000";
+    ctx.fillText("[ APPUYEZ SUR ENTREE ]", GAME_WIDTH / 2, 350);
+}
+
+function drawTerminalScreen() {
+    ctx.fillStyle = "#050505"; ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
+    ctx.strokeStyle = "#440000"; ctx.lineWidth = 2; ctx.strokeRect(20, 20, GAME_WIDTH - 40, GAME_HEIGHT - 40);
+    ctx.fillStyle = "#aa0000"; ctx.font = "bold 22px 'Courier New'"; ctx.textAlign = "left";
+    ctx.fillText("PIERRE TOMBALE : SÉLECTION DU RÊVE", 55, 65);
+    for (let i = 0; i < levels.length; i++) {
+        let lvl = levels[i];
+        let prefix = (i === selectedLevelIndex) ? " > " : "   ";
+        ctx.fillStyle = (i === selectedLevelIndex) ? "#ffffff" : (lvl.locked ? "#333" : "#aa0000");
+        ctx.fillText(`${prefix}[Nuit 0${lvl.id}] ${lvl.name}`, 60, 130 + (i * 38));
+    }
+    ctx.fillStyle = "#666"; ctx.font = "13px 'Courier New'"; ctx.fillText(storyLog, 55, 395);
+}
+
+function updateGameplay() {
+    player.update();
+
+    camera.x = player.x - GAME_WIDTH / 2;
+    if (camera.x < 0) camera.x = 0; if (camera.x > LEVEL_WIDTH - GAME_WIDTH) camera.x = LEVEL_WIDTH - GAME_WIDTH;
+
+    player.grounded = false;
+
+    platforms.forEach(plat => {
+        if (player.x + player.w > plat.x && player.x < plat.x + plat.w) {
+            if (player.y + player.h >= plat.y && player.y + player.h - player.vy <= plat.y + 14) {
+                player.vy = 0; player.y = plat.y - player.h; player.grounded = true;
+            }
+        }
+    });
+
+    crates.forEach(crate => {
+        if (checkCollision(player, crate)) {
+            let overlapX = Math.min(player.x + player.w, crate.x + crate.w) - Math.max(player.x, crate.x);
+            let overlapY = Math.min(player.y + player.h, crate.y + crate.h) - Math.max(player.y, crate.y);
+            if (overlapX < overlapY) {
+                if (player.x + player.w/2 < crate.x + crate.w/2) player.x -= overlapX; else player.x += overlapX;
+                player.vx = 0;
+            } else {
+                if (player.y + player.h/2 < crate.y + crate.h/2) { player.y -= overlapY; player.vy = 0; player.grounded = true; }
+                else { player.y += overlapY; player.vy = 0; }
+            }
+        }
+    });
+
+    enemies.forEach(enemy => {
+        enemy.update(player);
+        platforms.forEach(plat => {
+            if (enemy.x + enemy.w > plat.x && enemy.x < plat.x + plat.w) {
+                if (enemy.y + enemy.h >= plat.y && enemy.y + enemy.h - enemy.vy <= plat.y + 14) { enemy.vy = 0; enemy.y = plat.y - enemy.h; }
+            }
+        });
+    });
+
+    if (boss) {
+        boss.update(player);
+        platforms.forEach(plat => {
+            if (boss.x + boss.w > plat.x && boss.x < plat.x + plat.w) {
+                if (boss.y + boss.h >= plat.y && boss.y + boss.h - boss.vy <= plat.y + 15) { boss.vy = 0; boss.y = plat.y - boss.h; }
+            }
+        });
+    }
+
+    for (let i = projectiles.length - 1; i >= 0; i--) if (projectiles[i].update(player)) projectiles.splice(i, 1);
+    for (let i = particles.length - 1; i >= 0; i--) { particles[i].update(); if (particles[i].life <= 0) particles.splice(i, 1); }
+
+    let bossBlocker = (currentZone && currentZone.id === 7 && boss && boss.hp > 0);
+    if (checkCollision(player, endPortal) && !bossBlocker) {
+        currentState = STATES.VICTORY;
+        if (selectedLevelIndex + 1 < levels.length) levels[selectedLevelIndex + 1].locked = false;
+    }
+}
+
+function drawGameplay() {
+    // Ciel nocturne
+    ctx.fillStyle = currentZone ? currentZone.bg : "#050505"; ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
+
+    // Dessiner la Lune de Sang et les bâtiments gothiques (Parallaxe)
+    ctx.save();
+    let bgOffsetX = -(camera.x * 0.1);
+    
+    // Lune de Sang
+    ctx.fillStyle = 'rgba(180, 20, 20, 0.4)';
+    ctx.beginPath(); ctx.arc(bgOffsetX + 600, 120, 100, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(220, 40, 40, 0.9)';
+    ctx.beginPath(); ctx.arc(bgOffsetX + 600, 120, 90, 0, Math.PI * 2); ctx.fill();
+
+    // Silhouettes lointaines (Bâtiments victoriens)
+    ctx.fillStyle = '#0a0a0c';
+    let paraX = -(camera.x * 0.3) % 400;
+    for(let i=0; i<15; i++) {
+        let h = 150 + (i%3)*50;
+        ctx.fillRect(paraX + i*180 - 400, GAME_HEIGHT - h, 80, h);
+        // Flèches gothiques
+        ctx.beginPath(); ctx.moveTo(paraX + i*180 - 400, GAME_HEIGHT - h); ctx.lineTo(paraX + i*180 - 360, GAME_HEIGHT - h - 60); ctx.lineTo(paraX + i*180 - 320, GAME_HEIGHT - h); ctx.fill();
+    }
+    ctx.restore();
+
+    ctx.save(); ctx.translate(-camera.x, 0);
+
+    // Plateformes style pavés sombres
+    platforms.forEach(plat => {
+        ctx.fillStyle = currentZone ? currentZone.color : "#111"; ctx.fillRect(plat.x, plat.y, plat.w, plat.h);
+        ctx.fillStyle = "rgba(0, 0, 0, 0.5)"; ctx.fillRect(plat.x, plat.y, plat.w, 4);
+        // Texture rudimentaire de briques
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
+        for(let i=0; i<plat.w; i+=40) ctx.fillRect(plat.x + i, plat.y + 10, 38, 8);
+    });
+
+    crates.forEach(c => c.draw());
+
+    let isBossUp = (currentZone && currentZone.id === 7 && boss && boss.hp > 0);
+    // Lanterne (Checkpoint/Portal)
+    ctx.fillStyle = isBossUp ? 'rgba(255, 0, 0, 0.1)' : 'rgba(200, 150, 50, 0.2)';
+    ctx.fillRect(endPortal.x, endPortal.y, endPortal.w, endPortal.h);
+    ctx.fillStyle = isBossUp ? '#8a0000' : '#ffaa00';
+    ctx.fillRect(endPortal.x + 16, endPortal.y + 60, 8, 40); // Poteau
+    ctx.fillStyle = isBossUp ? '#ff0000' : '#ffffaa';
+    ctx.beginPath(); ctx.arc(endPortal.x + 20, endPortal.y + 50, 10, 0, Math.PI*2); ctx.fill(); // Lumière
+
+    enemies.forEach(enemy => enemy.draw());
+    if(boss) boss.draw();
+    projectiles.forEach(p => p.draw());
+    player.draw();
+    particles.forEach(p => p.draw());
+
+    ctx.restore();
+
+    // UI
+    ctx.fillStyle = "#111"; ctx.fillRect(25, 25, 260, 18); 
+    ctx.fillStyle = "#aa0000"; ctx.fillRect(27, 27, (player.hp / player.maxHp) * 256, 14);
+    ctx.strokeStyle = "#444"; ctx.strokeRect(25, 25, 260, 18);
+    ctx.fillStyle = "#fff"; ctx.font = "bold 11px 'Courier New'"; ctx.textAlign = "left";
+    ctx.fillText(`VITALITÉ [${player.hp}/${player.maxHp}]`, 35, 38);
+
+    let distance = Math.max(0, Math.floor((endPortal.x - player.x) / 10));
+    ctx.fillStyle = "#888"; ctx.font = "bold 12px 'Courier New'";
+    ctx.fillText(isBossUp ? "OBJECTIF : ABATTRE LA BÊTE" : `OBJECTIF : LANTERNE À ${distance}M`, 25, 60);
+
+    if (boss && boss.hp > 0) {
+        ctx.fillStyle = "#111"; ctx.fillRect(GAME_WIDTH/2 - 200, GAME_HEIGHT - 40, 400, 14);
+        ctx.fillStyle = "#8a0000"; ctx.fillRect(GAME_WIDTH/2 - 198, GAME_HEIGHT - 38, Math.max(0, (boss.hp / boss.maxHp)) * 396, 10);
+        ctx.strokeStyle = "#333"; ctx.strokeRect(GAME_WIDTH/2 - 200, GAME_HEIGHT - 40, 400, 14);
+        ctx.fillStyle = "#fff"; ctx.font = "bold 12px 'Courier New'"; ctx.textAlign = "center";
+        ctx.fillText("BÊTE AFFAMÉE DU CAUCHEMAR", GAME_WIDTH/2, GAME_HEIGHT - 48);
+    }
+
+    ctx.textAlign = "right";
+    if (player.styleRank !== "") {
+        ctx.fillStyle = "#fff"; ctx.font = "italic bold 30px 'Courier New'"; ctx.fillText(player.styleRank, GAME_WIDTH - 25, 48);
+    }
+    
+    if (player.comboCount > 0) {
+        ctx.font = "bold 18px 'Courier New'"; ctx.fillStyle = "#aaa"; ctx.fillText(`COMBO x${player.comboCount}`, GAME_WIDTH - 25, 75);
+    }
+}
+
+function drawEndScreen(title, titleColor, subtitle) {
+    ctx.fillStyle = "rgba(5, 0, 0, 0.92)"; ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
+    ctx.fillStyle = titleColor; ctx.font = "bold 54px 'Courier New'"; ctx.textAlign = "center"; ctx.fillText(title, GAME_WIDTH / 2, 190);
+    ctx.fillStyle = "#aaa"; ctx.font = "16px 'Courier New'"; ctx.fillText(subtitle, GAME_WIDTH / 2, 250);
+    ctx.fillStyle = "#777"; ctx.fillText("[ APPUYEZ SUR ENTRER POUR RETOURNER AU RÊVE ]", GAME_WIDTH / 2, 340);
+}
+
+window.addEventListener('contextmenu', e => e.preventDefault());
+window.addEventListener('mousedown', e => { if (currentState === STATES.GAMEPLAY && e.button === 2) player.attack(); });
+window.addEventListener('keydown', e => {
+    if (!e.key) return;
+    let key = e.key.toLowerCase(); keys[key] = true;
+    if (currentState === STATES.TITLE && e.key === 'Enter') currentState = STATES.TERMINAL;
+    else if (currentState === STATES.TERMINAL) {
+        if (key === 'z' || key === 'w' || e.key === 'ArrowUp') selectedLevelIndex = (selectedLevelIndex - 1 + levels.length) % levels.length;
+        if (key === 's' || e.key === 'ArrowDown') selectedLevelIndex = (selectedLevelIndex + 1) % levels.length;
+        if (e.key === 'Enter') {
+            let activeLvl = levels[selectedLevelIndex];
+            if (!activeLvl.locked) { initLevel(activeLvl); currentState = STATES.GAMEPLAY; } 
+        }
+    } else if (currentState === STATES.GAMEPLAY) {
+        if (key === 'z' || key === 'w' || e.key === ' ' || e.key === 'ArrowUp') player.jump();
+        if (e.key === 'Shift') player.dash();
+    } else if ((currentState === STATES.GAMEOVER || currentState === STATES.VICTORY) && e.key === 'Enter') currentState = STATES.TERMINAL;
+});
+window.addEventListener('keyup', e => { if(e.key) keys[e.key.toLowerCase()] = false; });
+
+gameLoop();
+</script>
+
+</body>
+</html>
